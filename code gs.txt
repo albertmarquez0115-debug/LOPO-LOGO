@@ -1,0 +1,1512 @@
+/*****************************************************************
+ * HR DOCUMENT CONTROLLER  -  Code.gs  (v8)
+ * Google Apps Script Web App (mobile-first) bound to the "LAYOUT" sheet
+ * New tabs are created automatically: SALES DATA, ACTIVITY LOG, SOA PAID LOG
+ *
+ * v8 updates
+ *  - Reliable embedding of supplier SOA files (JPG/PNG/WEBP/PDF) inside SOA PDF
+ *    with Drive folder case-insensitive lookup & PNG/JPEG thumbnail negotiation.
+ *  - Sales computation & Sales PDF strictly exclude column I (MADAM DECLARED).
+ *  - Cleaner numeric parsing & contractor price clearing on edit.
+ *****************************************************************/
+
+var CONFIG = {
+  SPREADSHEET_ID: '',            // blank = script is bound to the sheet (Extensions > Apps Script)
+  OWNER_EMAIL: '',               // blank = account that deploys the script (never shown in the app)
+  SENDER_NAME: 'LOPO Expiry Alerts',
+  BRAND: 'LOPO PIZZERIA',
+  POWERED_BY: '- POWERED BY HERGLAN -',
+  ALERT_DAYS: 30,
+  SEND_HOUR: 8,                  // daily alerts time (script timezone = Asia/Dubai)
+  REMIND_EXPIRED_WEEKDAY: 1,     // already-expired items re-sent once a week (1 = Monday)
+  BRANCHES: ['DT', 'DIC'],
+  BRANCH_NAMES: { DT: 'Downtown', DIC: 'Dubai Internet City' },
+  TABS: {                        // change only if your tab names are different
+    OHC: 'OHC',
+    CONTRACTOR: 'CONTRACTOR',
+    LEAVE: 'ANNUAL LEAVE',
+    LOGIN: 'LOG IN DETAILS',
+    SOA: 'SOA',
+    VISA: 'VISA'
+  },
+  SALES_TAB: 'SALES DATA',
+  LOG_TAB: 'ACTIVITY LOG',
+  PAIDLOG_TAB: 'SOA PAID LOG',
+  SOA_FOLDER: 'HR Document Controller - SOA',
+  SOA_FILES_FOLDER: 'HR Document Controller - SOA Files',
+  SOA_FILES_FOLDER_ID: '1dj-SU1kttsSPqEpswBgvK2ywAETUqn20',
+  REPORTS_FOLDER: 'HR Document Controller - Reports',
+  SOA_PDF_INCLUDE_FILES: true,   // embed uploaded supplier SOA files inside the SOA PDF
+  SOA_PDF_FILES_PER_SUPPLIER: 3, // newest N uploads per supplier (all-suppliers / multi report)
+  SOA_PDF_FILES_SINGLE: 6,       // newest N uploads when the PDF is for ONE supplier
+  SOA_PDF_MAX_FILES: 25,         // hard cap for one PDF (keeps generation fast)
+  VAT_RATE: 0.05, DELIVEROO_RATE: 0.30, CAREEM_RATE: 0.23, TALABAT_RATE: 0.29,
+  OHC_HEADER_ROW: 1,
+  VISA_HEADER_ROW: 1,
+  LOGIN_HEADER_ROW: 2,
+  SOA_HEADER_ROW: 1,
+  ACCRUAL_AMOUNT: 2.5,           // +2.5 days on the same day of every month after joining
+  LOGO_B64: '__LOGO_B64__'       // <-- PASTE YOUR OWN LOGO VALUE HERE (a ~400x400 PNG gives the sharpest PDFs)
+};
+
+var MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+var NAVY = '#0f2a6b', BLUE = '#1d4ed8';
+
+var DEFAULTS_ = {
+  ohc:        { enabled: true, days: 30, includeExpired: true, fields: { ohc: true, bfh: true }, recipients: [], sendToMe: true },
+  contractor: { enabled: true, days: 30, includeExpired: true, fields: { end: true, label: true }, recipients: [], sendToMe: true },
+  visa:       { enabled: true, days: 30, includeExpired: true, fields: { visa: true }, recipients: [], sendToMe: true }
+};
+
+/* ============================ WEB APP ============================ */
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('HR Document Controller')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function onOpen() {
+  try {
+    SpreadsheetApp.getUi().createMenu('HR Controller')
+      .addItem('Setup daily alerts', 'setupTriggers')
+      .addItem('Send alerts now (test)', 'sendTestAlerts')
+      .addToUi();
+  } catch (e) {}
+}
+
+/* ============================ HELPERS ============================ */
+
+function ss_() {
+  return CONFIG.SPREADSHEET_ID ? SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
+}
+function norm_(s) { return String(s == null ? '' : s).toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
+function sheet_(key) {
+  var want = norm_(CONFIG.TABS[key]), all = ss_().getSheets(), i;
+  for (i = 0; i < all.length; i++) if (norm_(all[i].getName()) === want) return all[i];
+  for (i = 0; i < all.length; i++) if (norm_(all[i].getName()).indexOf(want) > -1) return all[i];
+  throw new Error('Tab not found: "' + CONFIG.TABS[key] + '". Palitan ang CONFIG.TABS sa Code.gs.');
+}
+
+function tr_(s) { return String(s == null ? '' : s).trim(); }
+function up_(s) { return tr_(s).toUpperCase(); }
+function need_(v, label) { if (v === undefined || v === null || String(v).trim() === '') throw new Error(label + ' is required.'); }
+function num_(v) {
+  if (typeof v === 'number') return isNaN(v) ? 0 : v;
+  var s = String(v == null ? '' : v).trim().replace(/^AED\s*/i, '').replace(/[\s,]/g, '');
+  var n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
+}
+function r2_(n) { return Math.round(Number(n || 0) * 100) / 100; }
+function r3_(n) { return Math.round(Number(n || 0) * 1000) / 1000; }
+function L_(n) { var s = ''; while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+function isEmail_(s) { return /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(String(s || '').trim()); }
+function money_(n) { return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function money3_(n) { return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 3 }); }
+function today_() { var d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); }
+function locName_(b) { return CONFIG.BRANCH_NAMES[up_(b)] || b; }
+function safeName_(s) { return String(s || '').replace(/[\\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 60) || 'file'; }
+function userEmail_() { try { return Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail(); } catch (e) { return ''; } }
+function folder_(name, noCreate) { var it = DriveApp.getFoldersByName(name); return it.hasNext() ? it.next() : (noCreate ? null : DriveApp.createFolder(name)); }
+
+function monthsBetween_(from, to) {
+  var m = (to.getFullYear() - from.getFullYear()) * 12 + (to.getMonth() - from.getMonth());
+  if (to.getDate() < from.getDate()) m--;
+  return m;
+}
+
+function dInfo_(v) {
+  if (typeof v === 'string' && v.trim() !== '') { var p = new Date(v); v = isNaN(p) ? '' : p; }
+  if (!(v instanceof Date) || isNaN(v)) return { iso: '', disp: '', days: null };
+  var tz = Session.getScriptTimeZone();
+  var d0 = new Date(v.getFullYear(), v.getMonth(), v.getDate());
+  return {
+    iso: Utilities.formatDate(v, tz, 'yyyy-MM-dd'),
+    disp: Utilities.formatDate(v, tz, 'd-MMM-yyyy'),
+    days: Math.round((d0 - today_()) / 86400000)
+  };
+}
+
+function parseDate_(s) {
+  if (!s) return '';
+  var p = String(s).split('-');
+  return new Date(+p[0], +p[1] - 1, +p[2]);
+}
+
+function st_(d) {
+  if (d === null || d === undefined) return 'none';
+  if (d < 0) return 'expired';
+  if (d <= CONFIG.ALERT_DAYS) return 'soon';
+  return 'ok';
+}
+
+function minDays_(arr) {
+  var m = null;
+  arr.forEach(function (d) { if (d !== null && d !== undefined && (m === null || d < m)) m = d; });
+  return m;
+}
+
+function ownerEmail_() { return CONFIG.OWNER_EMAIL || Session.getEffectiveUser().getEmail(); }
+function safe_(fn) { try { return fn(); } catch (e) { return { error: String(e.message || e) }; } }
+
+function lastRow_(sh, col, from) {
+  var n = sh.getLastRow();
+  if (n < from) return from - 1;
+  var v = sh.getRange(from, col, n - from + 1, 1).getValues();
+  for (var i = v.length - 1; i >= 0; i--) if (String(v[i][0]).trim() !== '') return from + i;
+  return from - 1;
+}
+
+function newRowFrom_(sh, firstDataRow, last, ncols) {
+  var row = Math.max(last, firstDataRow - 1) + 1;
+  if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), row - sh.getMaxRows());
+  if (last >= firstDataRow) {
+    sh.getRange(last, 1, 1, ncols).copyTo(sh.getRange(row, 1, 1, ncols), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  }
+  return row;
+}
+
+function withLock_(fn) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { var r = fn(); SpreadsheetApp.flush(); return r; } finally { lock.releaseLock(); }
+}
+
+/* ============================ ACTIVITY LOG ============================ */
+
+function logAct_(action, mod, rec, det) {
+  try {
+    var ss = ss_(), sh = ss.getSheetByName(CONFIG.LOG_TAB);
+    if (!sh) {
+      sh = ss.insertSheet(CONFIG.LOG_TAB);
+      sh.appendRow(['TIMESTAMP', 'USER', 'ACTION', 'MODULE', 'RECORD', 'DETAILS']);
+      sh.getRange(1, 1, 1, 6).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+    sh.appendRow([new Date(), userEmail_(), action, mod, rec || '', det || '']);
+  } catch (e) {}
+}
+
+function getLog(limit) {
+  var sh = ss_().getSheetByName(CONFIG.LOG_TAB);
+  if (!sh || sh.getLastRow() < 2) return [];
+  var n = Math.min(Math.max(+limit || 200, 1), 500), last = sh.getLastRow(), start = Math.max(2, last - n + 1);
+  var v = sh.getRange(start, 1, last - start + 1, 6).getValues(), tz = Session.getScriptTimeZone();
+  return v.reverse().map(function (x) {
+    return {
+      when: x[0] instanceof Date ? Utilities.formatDate(x[0], tz, 'd MMM yyyy, HH:mm') : String(x[0]),
+      user: String(x[1]), action: String(x[2]), mod: String(x[3]), rec: String(x[4]), det: String(x[5])
+    };
+  });
+}
+
+/* ============================ SETTINGS ============================ */
+
+function rawSettings_() {
+  var raw = PropertiesService.getScriptProperties().getProperty('SETTINGS'), s = {};
+  try { s = raw ? JSON.parse(raw) : {}; } catch (e) { s = {}; }
+  return s;
+}
+
+function settings_() {
+  var s = rawSettings_(), out = {};
+  Object.keys(DEFAULTS_).forEach(function (k) {
+    var d = DEFAULTS_[k], x = s[k] || {}, f = {};
+    Object.keys(d.fields).forEach(function (n) { f[n] = (x.fields && x.fields[n] !== undefined) ? !!x.fields[n] : d.fields[n]; });
+    out[k] = {
+      enabled: x.enabled !== false,
+      days: (+x.days > 0 ? Math.min(365, Math.floor(+x.days)) : d.days),
+      includeExpired: x.includeExpired !== false,
+      fields: f,
+      recipients: (x.recipients || []).filter(isEmail_),
+      sendToMe: x.sendToMe !== false
+    };
+  });
+  out.pdfRecipients = (s.pdfRecipients || s.soaRecipients || []).filter(isEmail_);
+  return out;
+}
+
+function saveAlertSettings(mod, cfg) {
+  if (!DEFAULTS_[mod]) throw new Error('Unknown tab: ' + mod);
+  var s = rawSettings_(), d = DEFAULTS_[mod], f = {}, any = false;
+  Object.keys(d.fields).forEach(function (n) { f[n] = !!(cfg.fields && cfg.fields[n]); if (f[n]) any = true; });
+  if (cfg.enabled && !any) throw new Error('Select at least one item to alert on.');
+  var days = Math.floor(Number(cfg.days));
+  if (!days || days < 1 || days > 365) throw new Error('Days must be between 1 and 365.');
+  var rec = [];
+  (cfg.recipients || []).forEach(function (e) {
+    e = String(e).trim().toLowerCase();
+    if (!isEmail_(e)) throw new Error('Invalid email: ' + e);
+    if (rec.indexOf(e) < 0) rec.push(e);
+  });
+  s[mod] = { enabled: !!cfg.enabled, days: days, includeExpired: !!cfg.includeExpired, fields: f, recipients: rec, sendToMe: !!cfg.sendToMe };
+  if (!s[mod].sendToMe && !rec.length) throw new Error('Add at least one recipient, or keep "Also send to me".');
+  PropertiesService.getScriptProperties().setProperty('SETTINGS', JSON.stringify(s));
+  logAct_('EDIT', 'ALERTS', mod.toUpperCase(), (cfg.enabled ? 'ON' : 'OFF') + ' · ' + days + ' days');
+  return { settings: settings_() };
+}
+
+/* ============================ API ============================ */
+
+function mod_(k) {
+  var f = { ohc: getOHC_, contractor: getContractors_, leave: getLeave_, login: getLogins_, soa: getSOA_, visa: getVisa_, sales: getSales_ }[k];
+  return safe_(f);
+}
+function getMods_(list) { var o = {}; list.forEach(function (k) { o[k] = mod_(k); }); return o; }
+
+function getAll() {
+  var o = getMods_(['ohc', 'contractor', 'leave', 'login', 'soa', 'visa', 'sales']);
+  o.today = dInfo_(new Date()).disp;
+  o.brand = CONFIG.BRAND;
+  o.logo = CONFIG.LOGO_B64;
+  o.alertDays = CONFIG.ALERT_DAYS;
+  o.branches = CONFIG.BRANCHES;
+  o.branchNames = CONFIG.BRANCH_NAMES;
+  o.settings = settings_();
+  return o;
+}
+
+function saveRecord(tab, rec) {
+  var isNew = !rec.row;
+  var label = withLock_(function () {
+    switch (tab) {
+      case 'visa': return saveVisa_(rec);
+      case 'ohc': return saveOHC_(rec);
+      case 'contractor': return saveContractor_(rec);
+      case 'leave': return saveLeave_(rec);
+      case 'login': return saveLogin_(rec);
+      case 'soa': return saveSOA_(rec);
+      case 'sales': return saveSales_(rec);
+      default: throw new Error('Unknown tab: ' + tab);
+    }
+  });
+  logAct_(isNew ? 'ADD' : 'EDIT', tab.toUpperCase(), label, '');
+  return getMods_([tab]);
+}
+
+function deleteRecord(tab, row, kind) {
+  var label = withLock_(function () {
+    row = +row;
+    if (tab === 'sales') {
+      var ssh = salesSheet_();
+      if (!row || row < 2) throw new Error('Invalid row.');
+      var nm = monthLabel_(salesKey_(ssh.getRange(row, 1).getValue()) || '2000-01');
+      ssh.deleteRow(row);
+      return nm;
+    }
+    var keyMap = { visa: 'VISA', ohc: 'OHC', contractor: 'CONTRACTOR', leave: 'LEAVE', login: 'LOGIN' };
+    if (!keyMap[tab]) throw new Error('Delete not allowed for ' + tab);
+    var hdr = { visa: CONFIG.VISA_HEADER_ROW, ohc: CONFIG.OHC_HEADER_ROW, contractor: 2, login: CONFIG.LOGIN_HEADER_ROW }[tab];
+    if (tab === 'leave') hdr = leaveLayout_().hr;
+    if (!row || row <= hdr) throw new Error('Invalid row.');
+    var sh = sheet_(keyMap[tab]);
+    if (tab === 'ohc' && kind) {                    // delete only the OHC or only the BFH entry
+      var who = tr_(sh.getRange(row, 1).getValue()), col = kind === 'pic' ? 5 : 4, other = sh.getRange(row, kind === 'pic' ? 4 : 5).getValue();
+      sh.getRange(row, col).clearContent();
+      if (other === '' || other === null) sh.deleteRow(row);
+      return who + ' (' + (kind === 'pic' ? 'BFH' : 'OHC') + ')';
+    }
+    var nameCol = (tab === 'login') ? 2 : 1;
+    var nm2 = tr_(sh.getRange(row, nameCol).getValue());
+    sh.deleteRow(row);
+    return nm2;
+  });
+  logAct_('DELETE', tab.toUpperCase(), label, '');
+  return getMods_([tab]);
+}
+
+/* ============================ VISA ============================ */
+/* A NAME | B NATIONALITY | C DESIGNATION | D VISA | E VISA EXPIRED | F DAYS REMAINING */
+
+function getVisa_() {
+  var v = sheet_('VISA').getDataRange().getValues(), out = [];
+  for (var r = CONFIG.VISA_HEADER_ROW; r < v.length; r++) {
+    if (!tr_(v[r][0])) continue;
+    var d = dInfo_(v[r][4]);
+    out.push({
+      row: r + 1, name: tr_(v[r][0]), nationality: up_(v[r][1]), designation: up_(v[r][2]), type: up_(v[r][3]),
+      expiry: d.iso, expiryDisp: d.disp, days: d.days, status: st_(d.days), md: d.days === null ? 99999 : d.days
+    });
+  }
+  return out;
+}
+
+function saveVisa_(r) {
+  need_(r.name, 'Name'); need_(r.expiry, 'Visa Expiry Date');
+  var sh = sheet_('VISA'), row = +r.row;
+  if (!row) row = newRowFrom_(sh, CONFIG.VISA_HEADER_ROW + 1, lastRow_(sh, 1, CONFIG.VISA_HEADER_ROW + 1), 6);
+  sh.getRange(row, 1, 1, 5).setValues([[tr_(r.name), up_(r.nationality), up_(r.designation), up_(r.type), parseDate_(r.expiry)]]);
+  sh.getRange(row, 5).setNumberFormat('d-mmm-yyyy');
+  sh.getRange(row, 6).setFormula('=IF(E' + row + '="","",E' + row + '-TODAY())');
+  return tr_(r.name);
+}
+
+/* ============================ OHC / BFH ============================ */
+/* A NAME | B STORE | C DESIGNATION | D OHC-EXPIRATION | E BFH-EXPIRATION | F OHC status | G BFH status */
+
+function getOHC_() {
+  var v = sheet_('OHC').getDataRange().getValues(), out = [];
+  for (var r = CONFIG.OHC_HEADER_ROW; r < v.length; r++) {
+    if (!tr_(v[r][0])) continue;
+    var a = dInfo_(v[r][3]), b = dInfo_(v[r][4]), m = minDays_([a.days, b.days]);
+    out.push({
+      row: r + 1, name: tr_(v[r][0]), branch: up_(v[r][1]), designation: up_(v[r][2]),
+      ohc: a.iso, ohcDisp: a.disp, ohcDays: a.days,
+      bfh: b.iso, bfhDisp: b.disp, bfhDays: b.days,
+      status: st_(m), md: m === null ? 99999 : m
+    });
+  }
+  return out;
+}
+
+/** kind: 'ohc' -> writes only the OHC date (col D) | 'pic' (= BFH) -> writes only the BFH date (col E). */
+function saveOHC_(r) {
+  need_(r.name, 'Name'); need_(r.branch, 'Branch');
+  var kind = r.kind === 'pic' ? 'pic' : 'ohc', dateCol = kind === 'pic' ? 5 : 4;
+  need_(r.date, (kind === 'pic' ? 'BFH' : 'OHC') + ' Expiration Date');
+  var sh = sheet_('OHC'), row = +r.row;
+  if (!row) {                                       // same person already listed -> fill that row instead of duplicating
+    var v = sh.getDataRange().getValues();
+    for (var i = CONFIG.OHC_HEADER_ROW; i < v.length; i++) if (up_(v[i][0]) === up_(r.name)) { row = i + 1; break; }
+  }
+  if (!row) row = newRowFrom_(sh, CONFIG.OHC_HEADER_ROW + 1, lastRow_(sh, 1, CONFIG.OHC_HEADER_ROW + 1), 7);
+  sh.getRange(row, 1, 1, 3).setValues([[tr_(r.name), up_(r.branch), up_(r.designation)]]);
+  sh.getRange(row, dateCol).setValue(parseDate_(r.date)).setNumberFormat('d-mmm-yyyy');
+  sh.getRange(row, 6).setFormula('=IF(D' + row + '="","",IF(D' + row + '<TODAY(),"Expired",D' + row + '-TODAY()))');
+  sh.getRange(row, 7).setFormula('=IF(E' + row + '="","",IF(E' + row + '<TODAY(),"Expired",E' + row + '-TODAY()))');
+  return tr_(r.name) + ' (' + (kind === 'pic' ? 'BFH' : 'OHC') + ')';
+}
+
+/* ============================ CONTRACTOR ============================ */
+
+function contractorLayout_() {
+  var sh = sheet_('CONTRACTOR'), v = sh.getDataRange().getValues(), store = '', secs = {}, rows = [];
+  for (var r = 0; r < v.length; r++) {
+    var a = up_(v[r][0]);
+    if (a.indexOf('CONTRACTOR DETAILS') === 0) {
+      store = a.replace('CONTRACTOR DETAILS', '').trim();
+      secs[store] = { header: r + 1, last: r + 1 };
+      continue;
+    }
+    if (a === 'CONTRACTOR NAME') { if (secs[store]) secs[store].last = r + 1; continue; }
+    if (!store) continue;
+    if (a === '' && tr_(v[r][1]) === '') continue;
+    secs[store].last = r + 1;
+    rows.push({ row: r + 1, store: store, v: v[r] });
+  }
+  return { sh: sh, secs: secs, rows: rows };
+}
+
+function getContractors_() {
+  return contractorLayout_().rows.map(function (o) {
+    var v = o.v, e = dInfo_(v[2]), l = dInfo_(v[4]), m = minDays_([e.days, l.days]);
+    return {
+      row: o.row, store: o.store, supplier: tr_(v[0]), service: tr_(v[1]),
+      endContract: e.iso, endDisp: e.disp, endDays: e.days,
+      labelExp: l.iso, labelDisp: l.disp, labelDays: l.days,
+      duration: tr_(v[6]), contact: tr_(v[7]), mobile: tr_(v[8]),
+      price: (v[9] === '' || v[9] === null) ? '' : num_(v[9]),
+      status: st_(m), md: m === null ? 99999 : m
+    };
+  });
+}
+
+function numOrStr_(s) { s = tr_(s).replace(/[\s-]/g, ''); return /^\d+$/.test(s) ? Number(s) : s; }
+
+function saveContractor_(r) {
+  need_(r.supplier, 'Supplier Name');
+  var Ly = contractorLayout_(), sh = Ly.sh, row = +r.row;
+  if (!row) {
+    var sec = Ly.secs[up_(r.store)];
+    if (!sec) throw new Error('Branch section not found: ' + r.store);
+    sh.insertRowAfter(sec.last);
+    row = sec.last + 1;
+    sh.getRange(sec.last, 1, 1, 10).copyTo(sh.getRange(row, 1, 1, 10), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  }
+  sh.getRange(row, 1, 1, 3).setValues([[up_(r.supplier), up_(r.service), parseDate_(r.endContract)]]);
+  sh.getRange(row, 4).setFormula('=IF(C' + row + '="","",C' + row + '-TODAY())');
+  sh.getRange(row, 5).setValue(parseDate_(r.labelExp));
+  sh.getRange(row, 6).setFormula('=IF(E' + row + '="","",E' + row + '-TODAY())');
+  sh.getRange(row, 7, 1, 3).setValues([[up_(r.duration), up_(r.contact), numOrStr_(r.mobile)]]);
+  sh.getRange(row, 3).setNumberFormat('d-mmm-yyyy');
+  sh.getRange(row, 5).setNumberFormat('d-mmm-yyyy');
+  if (r.price !== '' && r.price !== null && r.price !== undefined) sh.getRange(row, 10).setValue(num_(r.price));
+  else sh.getRange(row, 10).clearContent();
+  return up_(r.supplier);
+}
+
+/* ============================ ANNUAL LEAVE ============================ */
+/* Header row is DETECTED automatically, columns are found by header text.
+   Only the CURRENT YEAR column is shown/edited in the app. Older years still count in "Taken" so Balance stays correct. */
+
+function leaveLayout_() {
+  var sh = sheet_('LEAVE'), lc = Math.max(sh.getLastColumn(), 1), maxR = Math.max(1, Math.min(sh.getLastRow(), 25));
+  var top = sh.getRange(1, 1, maxR, lc).getValues(), hr = -1, i, j, seen = [];
+  for (i = 0; i < top.length; i++) {
+    var hasName = false, hasTotal = false, hasJoin = false;
+    for (j = 0; j < lc; j++) {
+      var n = norm_(top[i][j]);
+      if (n === 'NAME') hasName = true;
+      if (n.indexOf('TOTAL') > -1) hasTotal = true;
+      if (n.indexOf('JOINING') > -1) hasJoin = true;
+    }
+    if (hasName && (hasTotal || hasJoin)) { hr = i; break; }
+  }
+  if (hr < 0) {
+    for (i = 0; i < Math.min(top.length, 6); i++) seen.push('row ' + (i + 1) + ': ' + top[i].filter(String).slice(0, 6).join(' | '));
+    throw new Error('Annual Leave header row not found in tab "' + sh.getName() + '" (need NAME + JOINING DATE / TOTAL). ' + seen.join(' ; '));
+  }
+  var H = top[hr], col = { sr: -1, name: -1, desig: -1, join: -1, ent: -1, start: -1, end: -1, total: -1, remark: -1 }, years = [];
+  for (j = 0; j < lc; j++) {
+    var h = norm_(H[j]);
+    if (!h) continue;
+    if (h.indexOf('SRNO') === 0) col.sr = j;
+    else if (h === 'NAME') col.name = j;
+    else if (h.indexOf('DESIGNATION') > -1) col.desig = j;
+    else if (h.indexOf('JOINING') > -1) col.join = j;
+    else if (h.indexOf('ENTITLEMENT') > -1 || h.indexOf('VACATION') > -1) col.ent = j;
+    else if (h === 'START') col.start = j;
+    else if (h === 'END') col.end = j;
+    else if (h.indexOf('TOTAL') > -1) col.total = j;
+    else if (h.indexOf('REMARK') > -1) col.remark = j;
+    else if (/^(19|20)\d{2}$/.test(h)) years.push({ idx: j, label: String(H[j]).trim() });
+  }
+  if (col.name < 0) throw new Error('NAME column not found in Annual Leave header.');
+  return { sh: sh, hr: hr + 1, first: hr + 2, lc: lc, col: col, years: years };
+}
+
+function g_(x, i) { return i < 0 || i === undefined ? '' : x[i]; }
+function curYear_() { return String(new Date().getFullYear()); }
+
+function getLeave_() {
+  var Ly = leaveLayout_(), sh = Ly.sh, c = Ly.col, out = [], cy = curYear_();
+  var n = sh.getLastRow() - Ly.first + 1;
+  if (n > 0) {
+    var v = sh.getRange(Ly.first, 1, n, Ly.lc).getValues(), t0 = today_();
+    v.forEach(function (x, i) {
+      if (!tr_(x[c.name])) return;
+      var j = dInfo_(g_(x, c.join)), s = dInfo_(g_(x, c.start)), e = dInfo_(g_(x, c.end)), taken = 0, vl = {}, accrued = 0, nextIn = null;
+      vl[cy] = 0;
+      Ly.years.forEach(function (y) { var a = num_(x[y.idx]); taken += a; if (y.label === cy) vl[cy] = a; });
+      if (j.iso) {
+        var jd = parseDate_(j.iso), mo = monthsBetween_(jd, t0);
+        if (mo >= 0) {
+          accrued = mo * CONFIG.ACCRUAL_AMOUNT;
+          var nx = new Date(jd.getFullYear(), jd.getMonth() + mo + 1, jd.getDate());
+          nextIn = Math.round((nx - t0) / 86400000);
+        }
+      }
+      out.push({
+        row: Ly.first + i, sr: g_(x, c.sr), name: tr_(x[c.name]), designation: tr_(g_(x, c.desig)),
+        joining: j.iso, joiningDisp: j.disp, start: s.iso, startDisp: s.disp, end: e.iso, endDisp: e.disp,
+        accrued: accrued, taken: taken, balance: accrued - taken, nextIn: nextIn, vl: vl, remark: tr_(g_(x, c.remark))
+      });
+    });
+  }
+  return { years: [cy], rows: out };
+}
+
+function setLeaveFormulas_(Ly, row) {
+  var c = Ly.col, sh = Ly.sh;
+  if (!Ly.years.length) return;
+  var a = L_(Ly.years[0].idx + 1), b = L_(Ly.years[Ly.years.length - 1].idx + 1), sum = 'SUM(' + a + row + ':' + b + row + ')';
+  if (c.total >= 0) sh.getRange(row, c.total + 1).setFormula('=' + sum);
+  if (c.ent >= 0 && c.join >= 0) {
+    var d = L_(c.join + 1) + row;
+    sh.getRange(row, c.ent + 1).setFormula('=IF(' + d + '="","",IF(' + d + '>TODAY(),0,DATEDIF(' + d + ',TODAY(),"M")*' + CONFIG.ACCRUAL_AMOUNT + ')-' + sum + ')');
+  }
+}
+
+/** Adds the year column when a new year starts (called automatically when you save/add VL). */
+function addYearCol_(year) {
+  var Ly = leaveLayout_();
+  if (!Ly.years.length) throw new Error('No year columns found to extend.');
+  var sh = Ly.sh, lastY = Ly.years[Ly.years.length - 1].idx + 1, pos = lastY + 1;
+  sh.insertColumnBefore(pos);
+  sh.getRange(1, lastY, sh.getMaxRows(), 1).copyTo(sh.getRange(1, pos, sh.getMaxRows(), 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  sh.getRange(Ly.hr, pos).setValue(Number(year));
+  var L2 = leaveLayout_(), n = sh.getLastRow() - L2.first + 1;
+  if (n > 0) {
+    var names = sh.getRange(L2.first, L2.col.name + 1, n, 1).getValues();
+    names.forEach(function (x, k) { if (tr_(x[0])) setLeaveFormulas_(L2, L2.first + k); });
+  }
+}
+
+function ensureYearCol_(year) {
+  var Ly = leaveLayout_(), i;
+  for (i = 0; i < Ly.years.length; i++) if (Ly.years[i].label === year) return Ly;
+  addYearCol_(year);
+  return leaveLayout_();
+}
+
+function saveLeave_(r) {
+  need_(r.name, 'Name'); need_(r.joining, 'Joining Date');
+  var cy = curYear_(), vl = r.vl || {};
+  var Ly = (cy in vl) ? ensureYearCol_(cy) : leaveLayout_(), sh = Ly.sh, c = Ly.col, row = +r.row;
+  var put = function (idx, val) { if (idx >= 0) sh.getRange(row, idx + 1).setValue(val); };
+  if (!row) {
+    var last = lastRow_(sh, c.name + 1, Ly.first);
+    row = newRowFrom_(sh, Ly.first, last, Ly.lc);
+    var prev = (last >= Ly.first && c.sr >= 0) ? num_(sh.getRange(last, c.sr + 1).getValue()) : 0;
+    put(c.sr, prev + 1);
+  }
+  put(c.name, tr_(r.name));
+  put(c.desig, tr_(r.designation));
+  put(c.join, parseDate_(r.joining));
+  if (c.join >= 0) sh.getRange(row, c.join + 1).setNumberFormat('d-mmm-yyyy');
+  put(c.start, parseDate_(r.start));
+  put(c.end, parseDate_(r.end));
+  Ly.years.forEach(function (y) {
+    if (!(y.label in vl)) return;                  // old years are never touched
+    var val = vl[y.label];
+    sh.getRange(row, y.idx + 1).setValue(val === '' || val == null ? '' : Number(val));
+  });
+  put(c.remark, tr_(r.remark));
+  setLeaveFormulas_(Ly, row);
+  return tr_(r.name);
+}
+
+function addVL(row, yearLabel, days) {
+  var who = withLock_(function () {
+    var Ly = ensureYearCol_(String(yearLabel)), y = null;
+    Ly.years.forEach(function (o) { if (o.label === String(yearLabel)) y = o; });
+    if (!y) throw new Error('Year column not found: ' + yearLabel);
+    days = Number(days);
+    if (!days || isNaN(days)) throw new Error('Enter number of VL days.');
+    var cell = Ly.sh.getRange(+row, y.idx + 1);
+    cell.setValue(num_(cell.getValue()) + days);
+    setLeaveFormulas_(Ly, +row);
+    return tr_(Ly.sh.getRange(+row, Ly.col.name + 1).getValue()) + ' (+' + days + ' VL)';
+  });
+  logAct_('ADD VL', 'LEAVE', who, 'Year ' + yearLabel);
+  return getMods_(['leave']);
+}
+
+/* ============================ LOG IN DETAILS ============================ */
+
+function getLogins_() {
+  var v = sheet_('LOGIN').getDataRange().getValues(), out = [];
+  for (var r = CONFIG.LOGIN_HEADER_ROW; r < v.length; r++) {
+    if (!tr_(v[r][1])) continue;
+    out.push({ row: r + 1, sr: v[r][0], name: tr_(v[r][1]), username: tr_(v[r][2]), password: tr_(v[r][3]) });
+  }
+  return out;
+}
+
+function saveLogin_(r) {
+  need_(r.name, 'Name');
+  var sh = sheet_('LOGIN'), row = +r.row, first = CONFIG.LOGIN_HEADER_ROW + 1, isNew = !row;
+  if (isNew) {
+    var last = lastRow_(sh, 2, first);
+    row = newRowFrom_(sh, first, last, 4);
+    var prev = last >= first ? num_(sh.getRange(last, 1).getValue()) : 0;
+    sh.getRange(row, 1).setValue(prev + 1);
+  }
+  var vals = [tr_(r.name), tr_(r.username), tr_(r.password)];
+  for (var i = 0; i < 3; i++) {
+    var c = sh.getRange(row, 2 + i);
+    if (!isNew && tr_(c.getValue()) === vals[i]) continue;
+    c.setNumberFormat('@').setValue(vals[i]);
+  }
+  return tr_(r.name);
+}
+
+/* ============================ SOA ============================ */
+
+/** Month key "yyyy-MM". The DISPLAYED header text wins ("Nov-25" = Nov 2025), so a header typed as
+    "Nov-25" that Sheets turned into 25-Nov-<this year> is still read as 2025 (never as the current year). */
+function monthKey_(h, disp) {
+  var mi, y, m, s = (disp === undefined || disp === null) ? '' : tr_(disp), names = MONTHS.map(function (x) { return x.toUpperCase(); });
+  m = /^([A-Za-z]{3})[A-Za-z]*[-\s'\/.,]+(\d{2}|\d{4})$/.exec(s);
+  if (m) {
+    mi = names.indexOf(m[1].toUpperCase());
+    if (mi > -1) { y = m[2].length === 2 ? 2000 + Number(m[2]) : Number(m[2]); return y + '-' + ('0' + (mi + 1)).slice(-2); }
+  }
+  if (h instanceof Date && !isNaN(h)) {
+    y = h.getFullYear();
+    if (h.getDate() !== 1) y = 2000 + h.getDate();      // "Nov-25" mis-read as 25 Nov -> day = year
+    return y + '-' + ('0' + (h.getMonth() + 1)).slice(-2);
+  }
+  m = /^([A-Za-z]{3})[-\s'](\d{2,4})$/.exec(tr_(h));
+  if (!m) return '';
+  mi = names.indexOf(m[1].toUpperCase());
+  if (mi < 0) return '';
+  y = m[2].length === 2 ? 2000 + Number(m[2]) : Number(m[2]);
+  return y + '-' + ('0' + (mi + 1)).slice(-2);
+}
+
+function monthLabel_(k) { var p = k.split('-'); return MONTHS[+p[1] - 1] + '-' + p[0].slice(2); }
+
+function soaLayout_() {
+  var sh = sheet_('SOA'), v = sh.getDataRange().getValues(), hr = CONFIG.SOA_HEADER_ROW - 1, hdr = v[hr], totalCol = -1, c, r;
+  var hd = sh.getRange(hr + 1, 1, 1, hdr.length).getDisplayValues()[0];
+  for (c = 1; c < hdr.length; c++) if (up_(hdr[c]) === 'TOTAL') { totalCol = c; break; }
+  if (totalCol < 0) throw new Error('Column "TOTAL" not found in SOA header row.');
+  var months = [];
+  for (c = 1; c < totalCol; c++) {
+    var k = monthKey_(hdr[c], hd[c]);
+    if (k) months.push({ idx: c, col: c + 1, key: k, label: monthLabel_(k) });
+  }
+  var totalRow = -1;
+  for (r = hr + 1; r < v.length; r++) if (up_(v[r][0]) === 'TOTAL') { totalRow = r; break; }
+  if (totalRow < 0) throw new Error('Row "TOTAL" not found in SOA column A.');
+  return { sh: sh, v: v, hr: hr, totalCol: totalCol, months: months, totalRow: totalRow, firstRow: hr + 1 };
+}
+
+function paidLog_() {
+  var ss = ss_(), log = ss.getSheetByName(CONFIG.PAIDLOG_TAB);
+  if (!log) {
+    log = ss.insertSheet(CONFIG.PAIDLOG_TAB);
+    log.appendRow(['DATE', 'SUPPLIER', 'SOA MONTH', 'AMOUNT', 'MARKED BY', 'STATUS']);
+    log.getRange(1, 1, 1, 6).setFontWeight('bold');
+    log.getRange('C:C').setNumberFormat('@');
+  }
+  return log;
+}
+
+/** Paid history (kept forever in the "SOA PAID LOG" tab), oldest first (2025 before 2026). */
+function getPaid_() {
+  var sh = ss_().getSheetByName(CONFIG.PAIDLOG_TAB);
+  if (!sh || sh.getLastRow() < 2) return [];
+  var rg = sh.getRange(2, 1, sh.getLastRow() - 1, 6), v = rg.getValues(), dv = rg.getDisplayValues(), tz = Session.getScriptTimeZone(), out = [];
+  v.forEach(function (x, i) {
+    if (String(x[5]).toUpperCase() !== 'PAID') return;
+    var key = monthKey_(x[2], dv[i][2]);
+    out.push({
+      supplier: tr_(x[1]), key: key, label: key ? monthLabel_(key) : tr_(dv[i][2]), amount: num_(x[3]),
+      date: x[0] instanceof Date ? Utilities.formatDate(x[0], tz, 'd MMM yyyy') : '', by: String(x[4] || '')
+    });
+  });
+  return out.sort(function (a, b) { return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0); });
+}
+
+function getSOA_() {
+  var Ly = soaLayout_(), items = [], by = {}, grand = 0, suppliers = [];
+  for (var r = Ly.firstRow; r < Ly.totalRow; r++) {
+    var sup = tr_(Ly.v[r][0]);
+    if (!sup) continue;
+    suppliers.push(sup);
+    Ly.months.forEach(function (m) {
+      var raw = Ly.v[r][m.idx];
+      if (raw === '' || raw === null) return;
+      var amt = num_(raw);
+      if (!amt) return;
+      items.push({ row: r + 1, col: m.col, supplier: sup, key: m.key, label: m.label, amount: amt });
+      by[sup] = (by[sup] || 0) + amt;
+      grand += amt;
+    });
+  }
+  items.sort(function (a, b) {
+    var x = a.supplier.toUpperCase(), y = b.supplier.toUpperCase();
+    return x < y ? -1 : x > y ? 1 : (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  });
+  suppliers.sort(function (a, b) { return a.toUpperCase() < b.toUpperCase() ? -1 : 1; });
+  var bySupplier = Object.keys(by).sort(function (a, b) { return a.toUpperCase() < b.toUpperCase() ? -1 : 1; }).map(function (s) {
+    var its = items.filter(function (i) { return i.supplier === s; });
+    return { supplier: s, total: r2_(by[s]), count: its.length, from: its[0].label, to: its[its.length - 1].label };
+  });
+  var keys = items.map(function (i) { return i.key; }).sort();
+  var paid = []; try { paid = getPaid_(); } catch (e) {}
+  return {
+    items: items, bySupplier: bySupplier, suppliers: suppliers, paid: paid,
+    grand: r2_(grand),
+    from: keys.length ? monthLabel_(keys[0]) : '', to: keys.length ? monthLabel_(keys[keys.length - 1]) : ''
+  };
+}
+
+function refreshSOATotals_() {
+  var Ly = soaLayout_(), sh = Ly.sh;
+  if (!Ly.months.length) return;
+  var a = L_(Ly.months[0].col), b = L_(Ly.months[Ly.months.length - 1].col), tcol = L_(Ly.totalCol + 1);
+  for (var r = Ly.firstRow; r < Ly.totalRow; r++) {
+    if (!tr_(Ly.v[r][0])) continue;
+    sh.getRange(r + 1, Ly.totalCol + 1).setFormula('=SUM(' + a + (r + 1) + ':' + b + (r + 1) + ')');
+  }
+  sh.getRange(Ly.totalRow + 1, Ly.totalCol + 1).setFormula('=SUM(' + tcol + (Ly.firstRow + 1) + ':' + tcol + Ly.totalRow + ')');
+}
+
+function saveSOA_(rec) {
+  var amount = Number(rec.amount);
+  if (rec.amount === '' || rec.amount === null || isNaN(amount)) throw new Error('Amount is required.');
+  var Ly = soaLayout_(), sh = Ly.sh;
+
+  if (rec.row && rec.col) {
+    sh.getRange(+rec.row, +rec.col).setValue(amount).setNumberFormat('#,##0.00');
+    refreshSOATotals_();
+    return tr_(sh.getRange(+rec.row, 1).getValue()) + ' · amount edited';
+  }
+
+  need_(rec.supplier, 'Supplier'); need_(rec.month, 'Month');
+  if (!/^\d{4}-\d{2}$/.test(rec.month)) throw new Error('Invalid month.');
+  var supName = up_(rec.supplier), ri = -1, r;
+  for (r = Ly.firstRow; r < Ly.totalRow; r++) if (up_(Ly.v[r][0]) === supName) { ri = r; break; }
+  if (ri < 0) {                                    // brand-new supplier
+    sh.insertRowBefore(Ly.totalRow + 1);
+    var nr = Ly.totalRow + 1;
+    sh.getRange(nr - 1, 1, 1, Ly.totalCol + 1).copyTo(sh.getRange(nr, 1, 1, Ly.totalCol + 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+    sh.getRange(nr, 1).setValue(supName);
+    Ly = soaLayout_();
+    ri = nr - 1;
+  }
+  var mc = null;
+  Ly.months.forEach(function (m) { if (m.key === rec.month) mc = m; });
+  if (!mc) {
+    var pos = Ly.totalCol + 1, after = null;
+    for (var i = 0; i < Ly.months.length; i++) if (Ly.months[i].key > rec.month) { pos = Ly.months[i].col; after = i; break; }
+    sh.insertColumnBefore(pos);
+    if (Ly.months.length) {
+      var src = (after === 0) ? pos + 1 : pos - 1;
+      sh.getRange(1, src, sh.getMaxRows(), 1).copyTo(sh.getRange(1, pos, sh.getMaxRows(), 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+    }
+    var p = rec.month.split('-');
+    sh.getRange(Ly.hr + 1, pos).setValue(new Date(+p[0], +p[1] - 1, 1)).setNumberFormat('mmm-yy');
+    Ly = soaLayout_();
+    Ly.months.forEach(function (m) { if (m.key === rec.month) mc = m; });
+  }
+  var cell = sh.getRange(ri + 1, mc.col);
+  cell.setValue(num_(cell.getValue()) + amount).setNumberFormat('#,##0.00');
+  refreshSOATotals_();
+  return supName + ' · ' + monthLabel_(rec.month) + ' · AED ' + money_(amount);
+}
+
+/** items: [{row,col}, ...]  mode: 'paid' (default) or 'delete' (entered by mistake). Both go to the "SOA PAID LOG" tab. */
+function markPaid(items, mode) {
+  var info = withLock_(function () {
+    var Ly = soaLayout_(), sh = Ly.sh, log = paidLog_(), total = 0, sup = '', n = 0;
+    (items || []).forEach(function (it) {
+      var cell = sh.getRange(+it.row, +it.col), amt = num_(cell.getValue());
+      if (!amt) return;
+      var s = tr_(sh.getRange(+it.row, 1).getValue()), label = '';
+      Ly.months.forEach(function (m) { if (m.col === +it.col) label = m.label; });
+      var nr = log.getLastRow() + 1;
+      log.getRange(nr, 3).setNumberFormat('@');
+      log.getRange(nr, 1, 1, 6).setValues([[new Date(), s, label, amt, userEmail_(), mode === 'delete' ? 'DELETED' : 'PAID']]);
+      cell.clearContent();
+      total += amt; sup = s; n++;
+    });
+    if (!n) throw new Error('Nothing to remove in the selected cells.');
+    refreshSOATotals_();
+    return { sup: sup, total: total, n: n };
+  });
+  logAct_(mode === 'delete' ? 'DELETE SOA' : 'MARK PAID', 'SOA', info.sup, info.n + ' month(s) · AED ' + money_(info.total));
+  return getMods_(['soa']);
+}
+
+/* ---------- SOA files on Google Drive (photo / PDF) ---------- */
+
+/** Uses CONFIG.SOA_FILES_FOLDER_ID when set (recommended), otherwise a folder created by name. */
+function soaRoot_() {
+  if (CONFIG.SOA_FILES_FOLDER_ID) {
+    try { return DriveApp.getFolderById(CONFIG.SOA_FILES_FOLDER_ID); }
+    catch (e) { throw new Error('SOA Drive folder ID is invalid or has no access. Check CONFIG.SOA_FILES_FOLDER_ID.'); }
+  }
+  return folder_(CONFIG.SOA_FILES_FOLDER);
+}
+
+function soaSupFolder_(sup, noCreate) {
+  var name = safeName_(up_(sup)), root = soaRoot_(), it = root.getFoldersByName(name);
+  if (it.hasNext()) return it.next();
+  // Case-insensitive / trimmed fallback so manually-created Drive folders still match
+  var subs = root.getFolders();
+  while (subs.hasNext()) {
+    var sub = subs.next();
+    if (safeName_(up_(sub.getName())) === name) return sub;
+  }
+  return noCreate ? null : root.createFolder(name);
+}
+
+function uploadSoaFile(sup, mime, b64) {
+  need_(sup, 'Supplier');
+  var ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf' }[mime];
+  if (!ext) throw new Error('Only JPG, PNG, WEBP or PDF files are allowed.');
+  if (!b64 || b64.length > 11 * 1024 * 1024) throw new Error('File is too large (max 8 MB).');
+  var tz = Session.getScriptTimeZone(), stamp = Utilities.formatDate(new Date(), tz, 'yyyyMMdd-HHmmss');
+  var name = safeName_(up_(sup)) + '_' + stamp + '.' + ext;
+  var f = soaSupFolder_(sup).createFile(Utilities.newBlob(Utilities.base64Decode(b64), mime, name));
+  f.setDescription(JSON.stringify({ supplier: up_(sup), by: userEmail_() }));
+  logAct_('UPLOAD SOA', 'SOA', up_(sup), name);
+  return { id: f.getId(), name: name };
+}
+
+function listSoaFiles(sup) {
+  need_(sup, 'Supplier');
+  var folder = soaSupFolder_(sup, true), out = [], tz = Session.getScriptTimeZone();
+  if (!folder) return out;
+  var it = folder.getFiles();
+  while (it.hasNext()) {
+    var f = it.next(), d = f.getDateCreated();
+    out.push({
+      id: f.getId(), name: f.getName(), mime: f.getMimeType(), size: f.getSize(), url: f.getUrl(), ts: d.getTime(),
+      date: Utilities.formatDate(d, tz, 'd MMM yyyy, HH:mm')
+    });
+  }
+  out.sort(function (a, b) { return b.ts - a.ts; });
+  return out.slice(0, 40);
+}
+
+function inSoaRoot_(f) {
+  var rid = soaRoot_().getId(), p = f.getParents();
+  while (p.hasNext()) {
+    var par = p.next();
+    if (par.getId() === rid) return true;
+    var gp = par.getParents();
+    while (gp.hasNext()) {
+      if (gp.next().getId() === rid) return true;
+    }
+  }
+  return false;
+}
+
+function getSoaFileData(id) {
+  var f = DriveApp.getFileById(id);
+  if (!inSoaRoot_(f)) throw new Error('File not found.');
+  var b = f.getBlob();
+  return { mime: b.getContentType(), b64: Utilities.base64Encode(b.getBytes()) };
+}
+
+function deleteSoaFile(id) {
+  var f = DriveApp.getFileById(id);
+  if (!inSoaRoot_(f)) throw new Error('File not found.');
+  var nm = f.getName();
+  f.setTrashed(true);
+  logAct_('DELETE FILE', 'SOA', nm, '');
+  return 'ok';
+}
+
+/** Newest uploaded files (photos + PDFs) of one supplier, as Drive File objects. Never throws. */
+function soaFilesFor_(sup, maxN) {
+  var out = [];
+  try {
+    var folder = soaSupFolder_(sup, true);
+    if (!folder || maxN < 1) return out;
+    var it = folder.getFiles();
+    while (it.hasNext()) {
+      var f = it.next(), m = f.getMimeType();
+      if (m === 'application/pdf' || /^image\//.test(m)) out.push(f);
+    }
+    out.sort(function (a, b) { return b.getDateCreated().getTime() - a.getDateCreated().getTime(); });
+  } catch (e) { return []; }
+  return out.slice(0, maxN);
+}
+
+/** Fetch a Drive-rendered PNG/JPEG preview (works for PDF page 1 and WEBP). Avoids WebP since Docs inlineImage rejects it. */
+function thumbBlob_(f, w) {
+  var sz = w || 1600, tok = ScriptApp.getOAuthToken();
+  var urls = [
+    'https://drive.google.com/thumbnail?id=' + f.getId() + '&sz=w' + sz,
+    'https://lh3.googleusercontent.com/d/' + f.getId() + '=w' + sz
+  ];
+  for (var i = 0; i < urls.length; i++) {
+    try {
+      var res = UrlFetchApp.fetch(urls[i], {
+        headers: { Authorization: 'Bearer ' + tok, Accept: 'image/png,image/jpeg,image/gif' },
+        muteHttpExceptions: true
+      });
+      if (res.getResponseCode() !== 200) continue;
+      var b = res.getBlob(), ct = String(b.getContentType() || '').toLowerCase();
+      if (ct === 'image/jpeg' || ct === 'image/png' || ct === 'image/gif') return b;
+    } catch (e) {}
+  }
+  try {
+    var tb = f.getThumbnail();
+    if (tb) return tb;
+  } catch (e2) {}
+  return null;
+}
+
+/** JPEG / PNG / GIF go in at full fidelity. Everything else (PDF, WEBP) via Drive's raster preview. */
+function soaImageBlob_(f) {
+  var m = String(f.getMimeType() || '').toLowerCase();
+  if (m === 'image/jpeg' || m === 'image/png' || m === 'image/gif') {
+    try { return f.getBlob(); } catch (e) {}
+  }
+  return thumbBlob_(f, 1600);
+}
+
+/** Appends every uploaded supplier SOA after the report, one file per page. groups: [{supplier, files:[File]}] */
+function appendSoaFiles_(body, groups, o) {
+  var tz = Session.getScriptTimeZone(), maxW = o.landscape ? 780 : 530, maxH = o.landscape ? 455 : 665;
+  groups.forEach(function (g) {
+    g.files.forEach(function (f, i) {
+      var blob = soaImageBlob_(f), isPdf = f.getMimeType() === 'application/pdf';
+      body.appendPageBreak();
+      var when = Utilities.formatDate(f.getDateCreated(), tz, 'd MMM yyyy, HH:mm');
+      var head = body.appendParagraph('SUPPLIER SOA  -  ' + g.supplier);
+      stylePara_(head, { align: DocumentApp.HorizontalAlignment.LEFT, size: 13, bold: true, color: NAVY });
+      try { head.setKeepWithNext(true); } catch (e0) {}
+      var cap = body.appendParagraph('Uploaded ' + when + '  |  file ' + (i + 1) + ' of ' + g.files.length + (isPdf ? '  |  PDF (page 1 preview)' : ''));
+      stylePara_(cap, { align: DocumentApp.HorizontalAlignment.LEFT, size: 9, color: '#6b7280', after: 6 });
+      try { cap.setKeepWithNext(true); } catch (e1) {}
+      var done = false;
+      if (blob) {
+        try {
+          var p = body.appendParagraph('');
+          p.setAlignment(DocumentApp.HorizontalAlignment.CENTER);
+          p.setSpacingBefore(0).setSpacingAfter(0);
+          var img = p.appendInlineImage(blob), w = img.getWidth(), h = img.getHeight();
+          if (w > 0 && h > 0) {
+            var k = Math.min(maxW / w, maxH / h, 2);
+            img.setWidth(Math.round(w * k)).setHeight(Math.round(h * k));
+          }
+          done = true;
+          o.embedded = (o.embedded || 0) + 1;
+        } catch (e2) { done = false; }
+      }
+      if (!done) {
+        stylePara_(body.appendParagraph('Preview unavailable for: ' + f.getName() + '  (' + f.getUrl() + ')'),
+          { align: DocumentApp.HorizontalAlignment.LEFT, size: 10, color: '#dc2626' });
+      }
+    });
+  });
+}
+
+/** Original PDF files of the selected suppliers as email attachments (images are already inside the report PDF). */
+function soaExtraAttachments_(o) {
+  var out = [], total = 0;
+  (o.soaFiles || []).forEach(function (g) {
+    g.files.forEach(function (f) {
+      if (f.getMimeType() !== 'application/pdf') return;
+      try {
+        var sz = f.getSize();
+        if (total + sz > 18 * 1024 * 1024) return;
+        total += sz;
+        out.push(f.getBlob().setName(safeName_(g.supplier) + '_' + f.getName()));
+      } catch (e) {}
+    });
+  });
+  return out;
+}
+
+/* ============================ SALES ============================ */
+/* SALES DATA tab (auto-created), one row per month:
+   A MONTH | B GROSS | C TIPS | D REFUND | E DELIVEROO SALES | F CAREEM SALES | G TALABAT SALES | H CAREEM DINE OUT | I MADAM DECLARED | J NOTE | K UPDATED
+   L VAT 5% | M DELIVEROO 30% | N CAREEM 23% | O TALABAT 29% | P TOTAL NET SALES   (L-P are sheet formulas, written by the app)
+   FORMULA:  NET = GROSS - TIPS - REFUND - VAT - DELIVEROO - CAREEM - TALABAT + CAREEM DINE OUT
+   Column I (MADAM DECLARED) is NEVER included or used in Net / Gross / Tips computation or system-computed totals,
+   and is NEVER printed in the exported Sales PDF. */
+
+function salesSheet_() {
+  var ss = ss_(), sh = ss.getSheetByName(CONFIG.SALES_TAB);
+  var head = ['MONTH', 'GROSS SALES', 'TIPS', 'REFUND', 'DELIVEROO SALES', 'CAREEM SALES', 'TALABAT SALES', 'CAREEM DINE OUT', 'MADAM DECLARED', 'NOTE', 'UPDATED',
+    'VAT 5%', 'DELIVEROO 30%', 'CAREEM 23%', 'TALABAT 29%', 'TOTAL NET SALES'];
+  if (!sh) {
+    sh = ss.insertSheet(CONFIG.SALES_TAB);
+    sh.appendRow(head);
+    sh.getRange(1, 1, 1, head.length).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange('A:A').setNumberFormat('@');
+  } else if (String(sh.getRange(1, 12).getValue()) === '') {
+    sh.getRange(1, 12, 1, 5).setValues([head.slice(11)]).setFontWeight('bold');
+  }
+  return sh;
+}
+
+function salesKey_(v) {
+  if (v instanceof Date && !isNaN(v)) return Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM');
+  var s = tr_(v);
+  return /^\d{4}-\d{2}$/.test(s) ? s : '';
+}
+
+/** System computation (full precision, rounded to 3 decimals only to remove float noise).
+    Column I (MADAM DECLARED) is strictly excluded from all Net / Gross / Tips totals. */
+function salesCalc_(r) {
+  var g = num_(r.gross);
+  var vat = g * CONFIG.VAT_RATE;
+  var dv = num_(r.deliveroo) * CONFIG.DELIVEROO_RATE;
+  var cr = num_(r.careem) * CONFIG.CAREEM_RATE;
+  var tl = num_(r.talabat) * CONFIG.TALABAT_RATE;
+  var dn = num_(r.dineout);
+  var net = g - num_(r.tips) - num_(r.refund) - vat - dv - cr - tl + dn;
+  return { vat: r3_(vat), deliverooFee: r3_(dv), careemFee: r3_(cr), talabatFee: r3_(tl), dineout: r3_(dn), net: r3_(net) };
+}
+
+function getSales_() {
+  var sh = salesSheet_(), n = sh.getLastRow(), out = [];
+  if (n >= 2) {
+    sh.getRange(2, 1, n - 1, 11).getValues().forEach(function (x, i) {
+      var key = salesKey_(x[0]);
+      if (!key) return;
+      var o = {
+        row: i + 2, key: key, label: monthLabel_(key), gross: num_(x[1]), tips: num_(x[2]), refund: num_(x[3]),
+        deliveroo: num_(x[4]), careem: num_(x[5]), talabat: num_(x[6]), dineout: num_(x[7]),
+        declared: (x[8] === '' || x[8] === null) ? null : num_(x[8]), note: tr_(x[9])
+      };
+      o.calc = salesCalc_(o);
+      o.diff = o.declared === null ? null : r3_(o.declared - o.calc.net);
+      out.push(o);
+    });
+  }
+  out.sort(function (a, b) { return a.key < b.key ? 1 : -1; });
+  return { rates: { vat: CONFIG.VAT_RATE, deliveroo: CONFIG.DELIVEROO_RATE, careem: CONFIG.CAREEM_RATE, talabat: CONFIG.TALABAT_RATE }, rows: out };
+}
+
+function findSalesRow_(sh, key, skipRow) {
+  var n = sh.getLastRow();
+  if (n < 2) return 0;
+  var v = sh.getRange(2, 1, n - 1, 1).getValues();
+  for (var i = 0; i < v.length; i++) if (salesKey_(v[i][0]) === key && (i + 2) !== skipRow) return i + 2;
+  return 0;
+}
+
+function saveSales_(r) {
+  if (!/^\d{4}-\d{2}$/.test(r.month || '')) throw new Error('Month is required.');
+  need_(r.gross, 'Gross Sales');
+  var sh = salesSheet_(), row = +r.row, dup = findSalesRow_(sh, r.month, row);
+  if (dup) { if (!row) row = dup; else throw new Error(monthLabel_(r.month) + ' already exists - edit that month instead.'); }
+  if (!row) row = Math.max(sh.getLastRow(), 1) + 1;
+  var decl = (r.declared === '' || r.declared === null || r.declared === undefined) ? '' : num_(r.declared);
+  sh.getRange(row, 1).setNumberFormat('@');
+  sh.getRange(row, 1, 1, 11).setValues([[r.month, num_(r.gross), num_(r.tips), num_(r.refund), num_(r.deliveroo), num_(r.careem), num_(r.talabat), num_(r.dineout), decl, tr_(r.note), new Date()]]);
+  sh.getRange(row, 2, 1, 8).setNumberFormat('#,##0.00');
+  sh.getRange(row, 12, 1, 5).setFormulas([[
+    '=B' + row + '*' + CONFIG.VAT_RATE,
+    '=E' + row + '*' + CONFIG.DELIVEROO_RATE,
+    '=F' + row + '*' + CONFIG.CAREEM_RATE,
+    '=G' + row + '*' + CONFIG.TALABAT_RATE,
+    '=B' + row + '-C' + row + '-D' + row + '-L' + row + '-M' + row + '-N' + row + '-O' + row + '+H' + row
+  ]]).setNumberFormat('#,##0.00#');
+  return monthLabel_(r.month);
+}
+
+function saveDeclared(key, val) {
+  withLock_(function () {
+    var sh = salesSheet_(), row = findSalesRow_(sh, key, 0);
+    if (!row) throw new Error('Month not found.');
+    var v = (val === '' || val === null || val === undefined) ? '' : num_(val);
+    if (val !== '' && val !== null && val !== undefined && isNaN(Number(String(val).replace(/[\s,]/g, '')))) throw new Error('Enter a valid number.');
+    sh.getRange(row, 9).setValue(v).setNumberFormat('#,##0.00');
+    sh.getRange(row, 11).setValue(new Date());
+  });
+  logAct_('EDIT', 'SALES', monthLabel_(key), 'MADAM DECLARED = ' + (val === '' ? '(cleared)' : money_(val)));
+  return getMods_(['sales']);
+}
+
+/* ============================ PDF BUILDER (Google Doc -> PDF) ============================ */
+/* PDF text is exported as VECTOR (sharp at any zoom). The only raster parts are the logo and the
+   uploaded supplier SOA photos. Paste a ~400x400 PNG into CONFIG.LOGO_B64 (drawn at 40pt, stays crisp).
+   o.big = true  ->  larger type + padding (used for SOA and Sales). */
+
+function colorFor_(d) { return d < 0 ? '#dc2626' : (d <= 7 ? '#ea580c' : '#b45309'); }
+function dayTxt_(d) {
+  if (d === null || d === undefined) return '-';
+  if (d < 0) return 'EXPIRED ' + (-d) + ' day' + (d === -1 ? '' : 's') + ' ago';
+  if (d === 0) return 'EXPIRES TODAY';
+  return d + ' day' + (d === 1 ? '' : 's') + ' left';
+}
+
+function newDoc_(landscape) {
+  var doc = DocumentApp.create('tmp_hr_pdf_' + new Date().getTime()), b = doc.getBody();
+  b.clear();
+  if (landscape) { b.setPageWidth(842); b.setPageHeight(595); } else { b.setPageWidth(595); b.setPageHeight(842); }
+  b.setMarginTop(24).setMarginBottom(24).setMarginLeft(30).setMarginRight(30);
+  return doc;
+}
+
+function stylePara_(p, o) {
+  o = o || {};
+  p.setAlignment(o.align || DocumentApp.HorizontalAlignment.CENTER);
+  p.setSpacingBefore(o.before || 0).setSpacingAfter(o.after || 0);
+  try { p.setLineSpacing(1); } catch (e) {}
+  if (p.getText().length) {
+    p.editAsText().setFontFamily('Arial').setFontSize(o.size || 10).setBold(!!o.bold).setForegroundColor(o.color || '#14213d');
+  }
+  return p;
+}
+
+function spacer_(body, size) { return stylePara_(body.appendParagraph('\u00A0'), { size: size || 3 }); }
+
+function banner_(body, title, subtitle) {
+  var t = body.appendTable([['']]);
+  t.setBorderWidth(0);
+  var cell = t.getCell(0, 0);
+  cell.setBackgroundColor(NAVY).setPaddingTop(8).setPaddingBottom(8);
+  var first = cell.getChild(0).asParagraph();
+  try {
+    if (CONFIG.LOGO_B64 && CONFIG.LOGO_B64.indexOf('__') !== 0) {
+      var img = first.appendInlineImage(Utilities.newBlob(Utilities.base64Decode(CONFIG.LOGO_B64), 'image/png', 'logo.png'));
+      img.setWidth(40).setHeight(40);
+    }
+  } catch (e) {}
+  stylePara_(first, { align: DocumentApp.HorizontalAlignment.CENTER });
+  stylePara_(cell.appendParagraph(CONFIG.BRAND), { size: 19, bold: true, color: '#ffffff', before: 1 });
+  stylePara_(cell.appendParagraph(title), { size: 12, color: '#fcd34d', bold: true, before: 1 });
+  if (subtitle) stylePara_(cell.appendParagraph(subtitle), { size: 9, color: '#cbd5e1', before: 1 });
+}
+
+function summaryBar_(body, text, bg, color) {
+  var t = body.appendTable([[text]]);
+  t.setBorderWidth(0);
+  var c = t.getCell(0, 0);
+  c.setBackgroundColor(bg || '#fef3c7').setPaddingTop(6).setPaddingBottom(6);
+  stylePara_(c.getChild(0).asParagraph(), { size: 13, bold: true, color: color || '#92400e' });
+}
+
+/** cell spec: string | {lines:[{t,color,bold,size}], bg} | {disp,days} */
+function fillCell_(cell, spec, o) {
+  o = o || {};
+  var lines;
+  if (spec && spec.days !== undefined && spec.disp !== undefined) {
+    lines = [{ t: spec.disp || '-', bold: true }];
+    if (spec.days !== null) lines.push({ t: dayTxt_(spec.days), color: colorFor_(spec.days), bold: true, size: (o.size || 9) - 1 });
+  } else if (spec && spec.lines) { lines = spec.lines; }
+  else { lines = [{ t: String(spec == null ? '' : spec) || '-' }]; }
+  var pad = o.pad == null ? 4 : o.pad;
+  cell.setPaddingTop(pad).setPaddingBottom(pad).setPaddingLeft(4).setPaddingRight(4);
+  cell.setVerticalAlignment(DocumentApp.VerticalAlignment.CENTER);
+  if (o.bg) cell.setBackgroundColor(o.bg);
+  for (var i = 0; i < lines.length; i++) {
+    var p = i === 0 ? cell.getChild(0).asParagraph() : cell.appendParagraph('');
+    p.setText(String(lines[i].t) === '' ? '\u00A0' : String(lines[i].t));   // never insert an empty text element
+    stylePara_(p, { align: o.align, size: lines[i].size || o.size || 9, bold: lines[i].bold || o.bold, color: lines[i].color || o.color });
+  }
+}
+
+function table_(body, heads, widths, rows, aligns, dense, big) {
+  var grid = [heads].concat(rows.map(function (r) { return r.map(function () { return 'x'; }); }));
+  var t = body.appendTable(grid);
+  t.setBorderWidth(0.5).setBorderColor('#d1d5db');
+  var C = DocumentApp.HorizontalAlignment, al = function (i) { return (aligns && aligns[i]) ? C[aligns[i]] : C.CENTER; };
+  var size = dense ? 8 : (big ? 12 : 9), pad = dense ? 2 : (big ? 7 : 4);
+  heads.forEach(function (h, i) {
+    fillCell_(t.getCell(0, i), h, { bg: BLUE, color: '#ffffff', bold: true, size: size, pad: pad, align: C.CENTER });
+    t.setColumnWidth(i, widths[i]);
+  });
+  rows.forEach(function (r, ri) {
+    var bg = ri % 2 ? '#f8fafc' : '#ffffff';
+    r.forEach(function (c, ci) {
+      fillCell_(t.getCell(ri + 1, ci), c, { bg: (c && c.bg) ? c.bg : bg, align: al(ci), bold: !!(c && c.bold), size: size, pad: pad });
+    });
+  });
+  return t;
+}
+
+function footer_(body) {
+  var tz = Session.getScriptTimeZone(), stamp = Utilities.formatDate(new Date(), tz, 'd MMM yyyy, HH:mm');
+  stylePara_(body.appendParagraph('Generated ' + stamp + '  |  ' + CONFIG.BRAND + ' - HR Document Controller'), { size: 8, color: '#9ca3af', before: 6 });
+  var s = CONFIG.POWERED_BY, p = body.appendParagraph(s);
+  stylePara_(p, { size: 8, bold: true, color: '#94a3b8', before: 2 });
+  var i = s.indexOf('HERGLAN');
+  if (i > -1) p.editAsText().setForegroundColor(i, i + 6, '#b45309').setFontSize(i, i + 6, 12).setBold(i, i + 6, true);
+}
+
+function finishPdf_(doc, name) {
+  try {                                            // drop the empty first paragraph Docs leaves behind
+    var b = doc.getBody(), c = b.getChild(0);
+    if (c.getType() === DocumentApp.ElementType.PARAGRAPH && !c.asParagraph().getText() && b.getNumChildren() > 1) b.removeChild(c);
+  } catch (e) {}
+  doc.saveAndClose();
+  var f = DriveApp.getFileById(doc.getId());
+  var blob = f.getAs('application/pdf').setName(name);
+  f.setTrashed(true);
+  return blob;
+}
+
+function dateStamp_() { return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'); }
+
+function pdfPages_(blob) {
+  try { var m = blob.getDataAsString('ISO-8859-1').match(/\/Type\s*\/Page[^s]/g); return m ? m.length : 0; } catch (e) { return 0; }
+}
+
+/** o: {title, subtitle, summary:{text,bg,color}, heads, widths, rows, aligns, landscape, big, fileName, footnote, soaFiles} */
+function buildPdf_(o, dense) {
+  o.embedded = 0;
+  var doc = newDoc_(o.landscape), b = doc.getBody();
+  banner_(b, o.title, o.subtitle);
+  spacer_(b, 3);
+  if (o.summary) { summaryBar_(b, o.summary.text, o.summary.bg, o.summary.color); spacer_(b, 3); }
+  table_(b, o.heads, o.widths, o.rows, o.aligns, dense, o.big);
+  if (o.footnote) stylePara_(b.appendParagraph(o.footnote), { size: 8, color: '#6b7280', before: 6 });
+  footer_(b);
+  if (o.soaFiles && o.soaFiles.length) appendSoaFiles_(b, o.soaFiles, o);
+  return finishPdf_(doc, o.fileName + '_' + dateStamp_() + '.pdf');
+}
+
+/** Builds the PDF; if it runs to extra pages, tries a denser layout and keeps whichever has fewer pages.
+    "big" reports (SOA / Sales) keep their large readable type even if they run to 2 pages. */
+function makePdf_(o) {
+  var blob = buildPdf_(o, false), pages = pdfPages_(blob);
+  if (pages > 1 && !o.big) {
+    var b2 = buildPdf_(o, true), p2 = pdfPages_(b2);
+    if (p2 && p2 < pages) { blob = b2; pages = p2; }
+  }
+  return { blob: blob, pages: pages, embedded: o.embedded || 0 };
+}
+
+/* ---------- report definitions ---------- */
+
+function asOf_() { return 'As of ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'd MMMM yyyy'); }
+
+/** sel: null (all unpaid) | {supplier, keys?} (one supplier) | {key, suppliers:[...]} (several suppliers, ONE month, ONE pdf)
+    The uploaded SOA files of every supplier in the report are embedded after the report page(s). */
+function soaOpts_(sel) {
+  var d = getSOA_(), items = d.items.slice(), one = sel && sel.supplier, multi = sel && sel.suppliers && sel.suppliers.length;
+  if (one) items = items.filter(function (i) { return i.supplier === sel.supplier && (!sel.keys || sel.keys.indexOf(i.key) > -1); });
+  else if (multi) items = items.filter(function (i) { return sel.suppliers.indexOf(i.supplier) > -1 && (!sel.key || i.key === sel.key); });
+  if (!items.length) throw new Error('No unpaid SOA found for the selection.');
+  var by = {}, order = [], grand = 0;
+  items.forEach(function (i) { if (!by[i.supplier]) { by[i.supplier] = []; order.push(i.supplier); } by[i.supplier].push(i); grand += i.amount; });
+  grand = r2_(grand);
+  var rows = [], ib = '#eef2ff';
+  order.forEach(function (s) {
+    var its = by[s], sub = 0;
+    its.forEach(function (i, k) { sub += i.amount; rows.push([{ lines: [{ t: k === 0 ? s : '', bold: true }] }, i.label, money_(i.amount)]); });
+    if (its.length > 1) rows.push([{ lines: [{ t: '' }], bg: ib }, { lines: [{ t: 'Subtotal', bold: true }], bg: ib }, { lines: [{ t: money_(sub), bold: true }], bg: ib }]);
+  });
+  rows.push([{ lines: [{ t: 'TOTAL', bold: true, color: '#ffffff' }], bg: NAVY }, { lines: [{ t: '' }], bg: NAVY }, { lines: [{ t: money_(grand), bold: true, color: '#ffffff' }], bg: NAVY }]);
+  var keys = items.map(function (i) { return i.key; }).sort(), range = keys.length ? (monthLabel_(keys[0]) + (keys[0] !== keys[keys.length - 1] ? '  to  ' + monthLabel_(keys[keys.length - 1]) : '')) : 'All paid';
+  var title, subtitle = range, sumTxt, fname;
+  if (one) { title = 'STATEMENT OF ACCOUNT - ' + sel.supplier; sumTxt = (sel.keys ? 'SELECTED TOTAL:  AED ' : 'TOTAL UNPAID:  AED ') + money_(grand); fname = 'SOA_' + safeName_(sel.supplier).replace(/\s/g, '_'); }
+  else if (multi) { title = 'STATEMENT OF ACCOUNT - ' + (sel.key ? monthLabel_(sel.key) : 'SELECTED'); subtitle = range + '  -  ' + order.length + ' supplier(s)'; sumTxt = 'TOTAL:  AED ' + money_(grand); fname = 'SOA_' + (sel.key || 'Selected') + '_' + order.length + 'Suppliers'; }
+  else { title = 'STATEMENT OF ACCOUNT - UNPAID'; sumTxt = 'TOTAL UNPAID:  AED ' + money_(grand); fname = 'SOA_Unpaid'; }
+
+  var groups = [], used = 0;
+  if (CONFIG.SOA_PDF_INCLUDE_FILES) {
+    order.forEach(function (s) {
+      var room = CONFIG.SOA_PDF_MAX_FILES - used;
+      if (room < 1) return;
+      var fl = soaFilesFor_(s, Math.min(one ? CONFIG.SOA_PDF_FILES_SINGLE : CONFIG.SOA_PDF_FILES_PER_SUPPLIER, room));
+      if (fl.length) { groups.push({ supplier: s, files: fl }); used += fl.length; }
+    });
+  }
+  return {
+    title: title, subtitle: subtitle, summary: { text: sumTxt },
+    heads: ['Supplier', 'SOA Month', 'Amount (AED)'], widths: [250, 120, 153], rows: rows, aligns: ['LEFT', 'CENTER', 'RIGHT'],
+    landscape: false, big: true, fileName: fname, soaFiles: groups
+  };
+}
+
+function leaveOpts_() {
+  var all = getLeave_().rows.slice().sort(function (a, b) { return a.name.toUpperCase() < b.name.toUpperCase() ? -1 : 1; }), low = null;
+  all.forEach(function (r) { if (low === null || r.balance < low) low = r.balance; });
+  var rows = all.map(function (r, i) {
+    return [String(i + 1), r.name, r.designation, r.joiningDisp, String(r.taken),
+      { lines: [{ t: String(r.balance), bold: true, size: 11, color: r.balance < 0 ? '#dc2626' : '#15803d' }] }];
+  });
+  return {
+    title: 'ANNUAL LEAVE - BALANCE', subtitle: asOf_() + '  -  ' + rows.length + ' employee(s)',
+    summary: { text: rows.length + ' employees  |  Lowest balance: ' + (low === null ? 0 : low), bg: '#dbeafe', color: '#1e3a8a' },
+    heads: ['#', 'Name', 'Designation', 'Joined', 'Taken', 'Balance'], widths: [30, 165, 115, 90, 60, 75], rows: rows,
+    aligns: ['CENTER', 'LEFT', 'CENTER', 'CENTER', 'CENTER', 'CENTER'], landscape: false, fileName: 'Annual_Leave'
+  };
+}
+
+function visaOpts_() {
+  var all = getVisa_().sort(function (a, b) { return a.md - b.md; }), ex = 0, sn = 0;
+  all.forEach(function (r) { if (r.days !== null && r.days < 0) ex++; else if (r.days !== null && r.days <= CONFIG.ALERT_DAYS) sn++; });
+  var rows = all.map(function (r) { return [r.name, r.nationality, r.designation, r.type, { disp: r.expiryDisp, days: r.days }]; });
+  return {
+    title: 'VISA - EXPIRY REPORT', subtitle: asOf_() + '  -  ' + rows.length + ' record(s)',
+    summary: { text: ex + ' expired  |  ' + sn + ' expiring within ' + CONFIG.ALERT_DAYS + ' days', bg: ex ? '#fee2e2' : '#dcfce7', color: ex ? '#991b1b' : '#166534' },
+    heads: ['Name', 'Nationality', 'Designation', 'Visa Type', 'Visa Expiry'], widths: [150, 85, 100, 85, 115], rows: rows,
+    aligns: ['LEFT', 'CENTER', 'CENTER', 'CENTER', 'CENTER'], landscape: false, fileName: 'Visa_Expiry'
+  };
+}
+
+function ohcOpts_() {
+  var all = getOHC_().sort(function (a, b) { return a.md - b.md; });
+  var rows = all.map(function (r) { return [r.name, locName_(r.branch), r.designation, { disp: r.ohcDisp, days: r.ohcDays }, { disp: r.bfhDisp, days: r.bfhDays }]; });
+  return {
+    title: 'OHC / BFH - EXPIRY REPORT', subtitle: asOf_() + '  -  ' + rows.length + ' staff',
+    heads: ['Name', 'Branch', 'Designation', 'OHC', 'BFH'], widths: [190, 110, 120, 181, 181], rows: rows,
+    aligns: ['LEFT', 'CENTER', 'CENTER', 'CENTER', 'CENTER'], landscape: true, fileName: 'OHC_BFH_Expiry'
+  };
+}
+
+function contractOpts_() {
+  var order = CONFIG.BRANCHES;
+  var all = getContractors_().sort(function (a, b) {
+    var x = order.indexOf(a.store), y = order.indexOf(b.store);
+    return x !== y ? x - y : a.md - b.md;
+  });
+  var rows = all.map(function (r) {
+    return [locName_(r.store), r.supplier, r.service, (r.contact || '-') + (r.mobile ? '  ' + r.mobile : ''),
+      { disp: r.endDisp, days: r.endDays }, { disp: r.labelDisp, days: r.labelDays }];
+  });
+  return {
+    title: 'CONTRACTORS - EXPIRY REPORT', subtitle: asOf_() + '  -  ' + rows.length + ' contractor(s)',
+    heads: ['Location', 'Supplier', 'Service', 'Contact', 'End Contract', 'Label Expiry'], widths: [95, 140, 125, 130, 146, 146], rows: rows,
+    aligns: ['LEFT', 'LEFT', 'LEFT', 'LEFT', 'CENTER', 'CENTER'], landscape: true, fileName: 'Contractors'
+  };
+}
+
+/** Sales PDF: monthly entries and computed totals only. Column I (MADAM DECLARED) is excluded. */
+function salesOpts_(key) {
+  var d = getSales_(), r = null;
+  d.rows.forEach(function (x) { if (x.key === key) r = x; });
+  if (!r) throw new Error('Sales month not found.');
+  var c = r.calc, p = function (x) { return Math.round(x * 100) + '%'; }, f = function (x) { return x ? money3_(x) : ''; };
+  var rows = [
+    ['GROSS SALES', '', f(r.gross)], ['TIPS', '', f(r.tips)], ['REFUND', '', f(r.refund)],
+    ['VAT ' + p(CONFIG.VAT_RATE), '', f(c.vat)],
+    ['DELIVEROO ' + p(CONFIG.DELIVEROO_RATE), f(r.deliveroo), f(c.deliverooFee)],
+    ['CAREEM ' + p(CONFIG.CAREEM_RATE), f(r.careem), f(c.careemFee)],
+    ['TALABAT ' + p(CONFIG.TALABAT_RATE), f(r.talabat), f(c.talabatFee)],
+    ['CAREEM DINE OUT', '', f(c.dineout)],
+    [{ lines: [{ t: 'TOTAL NET SALES', bold: true }], bg: '#fde047' }, { lines: [{ t: '' }], bg: '#fde047' }, { lines: [{ t: money3_(c.net), bold: true, color: '#ffffff', size: 13 }], bg: '#16a34a' }]
+  ];
+  return {
+    title: 'SALES - ' + r.label,
+    heads: ['Item', 'Sales (AED)', 'Amount (AED)'], widths: [255, 140, 140], rows: rows, aligns: ['LEFT', 'RIGHT', 'RIGHT'], landscape: false, big: true,
+    fileName: 'Sales_' + r.key
+  };
+}
+
+function reportOpts_(kind, arg) {
+  switch (kind) {
+    case 'soa': return soaOpts_(null);
+    case 'soasel': return soaOpts_(arg || {});
+    case 'soamulti': return soaOpts_(arg || {});
+    case 'leave': return leaveOpts_();
+    case 'visa': return visaOpts_();
+    case 'ohc': return ohcOpts_();
+    case 'contract': return contractOpts_();
+    case 'sales': return salesOpts_(arg);
+    default: throw new Error('Unknown report: ' + kind);
+  }
+}
+
+function getReportPdf(kind, arg) {
+  var res = makePdf_(reportOpts_(kind, arg)), isSoa = (kind === 'soa' || kind === 'soasel' || kind === 'soamulti');
+  var file = folder_(isSoa ? CONFIG.SOA_FOLDER : CONFIG.REPORTS_FOLDER).createFile(res.blob);
+  logAct_('PDF', kind.toUpperCase(), res.blob.getName(), res.pages + ' page(s)' + (res.embedded ? ' · ' + res.embedded + ' SOA file(s)' : ''));
+  return { name: res.blob.getName(), b64: Utilities.base64Encode(res.blob.getBytes()), url: file.getUrl(), pages: res.pages, embedded: res.embedded };
+}
+
+function parseEmails_(toStr) {
+  var list = String(toStr || '').split(/[,;\s]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(String), uniq = [];
+  if (!list.length) throw new Error('Enter at least one email address.');
+  list.forEach(function (e) { if (!isEmail_(e)) throw new Error('Invalid email: ' + e); if (uniq.indexOf(e) < 0) uniq.push(e); });
+  return uniq;
+}
+
+function emailReportPdf(kind, toStr, arg) {
+  var list = parseEmails_(toStr), o = reportOpts_(kind, arg), res = makePdf_(o);
+  var extra = soaExtraAttachments_(o), atts = [res.blob].concat(extra);
+  var note = 'Please see the attached PDF.' + (o.summary ? ' <b>' + o.summary.text + '</b>' : '') +
+    (res.embedded ? '<br>The supplier SOA file(s) are included inside the PDF (' + res.embedded + ' page(s))' + (extra.length ? ' and the original PDF file(s) are attached.' : '.') : '');
+  var html = emailHtml_(o.title, note, '');
+  list.forEach(function (e) {
+    MailApp.sendEmail({ to: e, subject: o.title, body: 'Please see the attached PDF.', htmlBody: html, attachments: atts, name: CONFIG.SENDER_NAME });
+  });
+  var s = rawSettings_(); s.pdfRecipients = list; PropertiesService.getScriptProperties().setProperty('SETTINGS', JSON.stringify(s));
+  logAct_('EMAIL PDF', kind.toUpperCase(), o.title, list.length + ' recipient(s)' + (res.embedded ? ' · ' + res.embedded + ' SOA file(s)' : ''));
+  return 'PDF sent to ' + list.length + ' recipient(s).';
+}
+
+/* ============================ EMAIL ALERTS ============================ */
+
+function setupTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'dailyAlerts') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('dailyAlerts').timeBased().everyDays(1).atHour(CONFIG.SEND_HOUR).create();
+  try { SpreadsheetApp.getUi().alert('Daily alerts set: every day around ' + CONFIG.SEND_HOUR + ':00 (Asia/Dubai).'); } catch (e) {}
+  return 'ok';
+}
+
+function dailyAlerts() { runAlerts_(null, false); }
+
+function sendTestAlerts(mod) {
+  var r = runAlerts_(typeof mod === 'string' ? mod : null, true), parts = [], any = 0;
+  Object.keys(r).forEach(function (k) { parts.push(k.toUpperCase() + ': ' + r[k].items); any += r[k].items; });
+  if (!any) return 'Nothing to send - no matching expiry records.';
+  logAct_('SEND ALERT', 'ALERTS', parts.join(', '), '');
+  return 'Alert sent (' + parts.join(', ') + ').';
+}
+
+function brandHtml_() {
+  var s = CONFIG.POWERED_BY, i = s.indexOf('HERGLAN');
+  if (i < 0) return s;
+  return '<span style="color:#94a3b8">' + s.slice(0, i) + '</span><span style="color:#b45309;font-size:15px;letter-spacing:5px">HERGLAN</span><span style="color:#94a3b8">' + s.slice(i + 7) + '</span>';
+}
+
+function emailHtml_(title, intro, table) {
+  return '<div style="font-family:Arial,Helvetica,sans-serif;max-width:760px;color:#14213d">' +
+    '<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse"><tr><td bgcolor="' + NAVY + '" style="background:' + NAVY + ';padding:16px 18px;border-radius:10px 10px 0 0">' +
+    '<div style="color:#ffffff;font-size:20px;font-weight:bold;letter-spacing:1px">' + CONFIG.BRAND + '</div>' +
+    '<div style="color:#fcd34d;font-size:13px;font-weight:bold;margin-top:2px">' + title + '</div></td></tr></table>' +
+    '<p style="margin:14px 2px;color:#374151;font-size:14px">' + intro + '</p>' + table +
+    '<p style="color:#9ca3af;font-size:12px;margin-top:16px;text-align:center">' + CONFIG.BRAND + ' - HR Document Controller (automatic alert)</p>' +
+    '<p style="text-align:center;margin:4px 0 0;font-size:12px;font-weight:bold;letter-spacing:2px">' + brandHtml_() + '</p></div>';
+}
+
+function tblHtml_(heads, rows) {
+  var th = 'style="background:' + BLUE + ';color:#fff;padding:8px 6px;text-align:center;font-size:12px"';
+  var td = 'style="padding:8px 6px;border-bottom:1px solid #e5e7eb;font-size:13px;vertical-align:middle;text-align:center"';
+  return '<table style="border-collapse:collapse;width:100%;table-layout:auto"><tr>' +
+    heads.map(function (h) { return '<th ' + th + '>' + h + '</th>'; }).join('') + '</tr>' +
+    rows.map(function (r) {
+      return '<tr>' + r.map(function (c) {
+        if (c && c.days !== undefined && c.disp !== undefined)
+          return '<td ' + td + '>' + (c.disp || '-') + (c.days === null ? '' : '<br><b style="color:' + colorFor_(c.days) + '">' + dayTxt_(c.days) + '</b>') + '</td>';
+        return '<td ' + td + '>' + (c == null ? '' : c) + '</td>';
+      }).join('') + '</tr>';
+    }).join('') + '</table>';
+}
+
+function recipients_(c) {
+  var list = [], add = function (e) { e = String(e || '').trim().toLowerCase(); if (e && list.indexOf(e) < 0) list.push(e); };
+  if (c.sendToMe) add(ownerEmail_());
+  c.recipients.forEach(add);
+  if (!list.length) add(ownerEmail_());
+  return list;
+}
+
+function sendMail_(list, subject, html, plain, attachments) {
+  list.forEach(function (to) {
+    MailApp.sendEmail({ to: to, subject: subject, body: plain, htmlBody: html, attachments: attachments || [], name: CONFIG.SENDER_NAME });
+  });
+}
+
+function runAlerts_(only, force) {
+  var cfgAll = settings_(), res = {}, isRemindDay = (new Date().getDay() === CONFIG.REMIND_EXPIRED_WEEKDAY);
+  var mods = only ? [only] : ['ohc', 'contractor', 'visa'];
+  var stamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'd MMMM yyyy');
+  mods.forEach(function (m) {
+    var c = cfgAll[m];
+    res[m] = { items: 0 };
+    if (!c || (!c.enabled && !force)) return;
+    var inW = function (d) {
+      if (d === null || d === undefined) return false;
+      if (d >= 0) return d <= c.days;
+      return c.includeExpired && (isRemindDay || force);
+    };
+    var dOf = function (r) { var mn = null; r.forEach(function (x) { if (x && x.days != null && (mn === null || x.days < mn)) mn = x.days; }); return mn === null ? 99999 : mn; };
+    var rows = [], heads, widths, title, fname, subject;
+
+    if (m === 'ohc') {
+      title = 'OHC / BFH - Expiry Report'; fname = 'OHC_BFH_Expiry'; subject = 'OHC / BFH Expiry';
+      heads = ['Name', 'Branch', 'Designation', 'OHC', 'BFH'];
+      widths = [190, 110, 120, 181, 181];
+      getOHC_().forEach(function (r) {
+        if ((c.fields.ohc && inW(r.ohcDays)) || (c.fields.bfh && inW(r.bfhDays)))
+          rows.push([r.name, locName_(r.branch), r.designation, { disp: r.ohcDisp, days: r.ohcDays }, { disp: r.bfhDisp, days: r.bfhDays }]);
+      });
+    } else if (m === 'contractor') {
+      title = 'Contractor - Expiry Report'; fname = 'Contractor_Expiry'; subject = 'Contractor Expiry';
+      heads = ['Location', 'Supplier', 'Service', 'Contact', 'Item', 'Expiry Date'];
+      widths = [110, 140, 130, 120, 90, 192];
+      getContractors_().forEach(function (r) {
+        var ct = (r.contact || '-') + (r.mobile ? '  ' + r.mobile : ''), loc = locName_(r.store);
+        if (c.fields.end && inW(r.endDays)) rows.push([loc, r.supplier, r.service, ct, 'End Contract', { disp: r.endDisp, days: r.endDays }]);
+        if (c.fields.label && inW(r.labelDays)) rows.push([loc, r.supplier, r.service, ct, 'Label Expiration', { disp: r.labelDisp, days: r.labelDays }]);
+      });
+    } else {
+      title = 'Visa - Expiry Report'; fname = 'Visa_Expiry'; subject = 'Visa Expiry';
+      heads = ['Name', 'Nationality', 'Designation', 'Visa Type', 'Visa Expiry'];
+      widths = [190, 120, 140, 130, 202];
+      getVisa_().forEach(function (r) { if (c.fields.visa && inW(r.days)) rows.push([r.name, r.nationality, r.designation, r.type, { disp: r.expiryDisp, days: r.days }]); });
+    }
+    if (!rows.length) return;
+    rows.sort(function (a, b) { return dOf(a) - dOf(b); });
+    var pdf = null;
+    try { pdf = makePdf_({ title: title, subtitle: 'As of ' + stamp + '  -  ' + rows.length + ' record(s)', heads: heads, widths: widths, rows: rows, landscape: true, fileName: fname }).blob; } catch (e) { pdf = null; }
+    var expiredN = rows.filter(function (r) { return dOf(r) < 0; }).length;
+    var intro = 'As of ' + stamp + ': <b>' + rows.length + '</b> item(s) need attention' + (expiredN ? ' (<b style="color:#dc2626">' + expiredN + ' already expired</b>)' : '') + '.' + (pdf ? ' Full report attached as PDF.' : '');
+    sendMail_(recipients_(c), subject + ' - ' + rows.length + ' item(s)', emailHtml_(title, intro, tblHtml_(heads, rows)), title + ' - see details.', pdf ? [pdf] : []);
+    res[m].items = rows.length;
+  });
+  return res;
+}
